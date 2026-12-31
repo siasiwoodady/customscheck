@@ -1,0 +1,15 @@
+{
+  "description": "공식 API 자동 갱신 시 수동으로 항상 유지하거나 제외할 항목 관리 파일",
+  "ingredients": {
+    "alwaysInclude": [],
+    "alwaysExclude": []
+  },
+  "products": {
+    "alwaysInclude": [],
+    "alwaysExclude": []
+  },
+  "drugs": {
+    "alwaysInclude": [],
+    "alwaysExclude": []
+  }
+}
