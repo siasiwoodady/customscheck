@@ -78,7 +78,8 @@ def _first_value(obj: Any, names: Iterable[str]) -> str | None:
 
 def _get_text(url: str, params: dict[str, str]) -> str:
     query = urllib.parse.urlencode(params)
-    raw, _ = common.http_get_bytes(f"{url}?{query}", timeout=40, retries=3)
+    referer = os.getenv("LAW_REFERER", "https://kcscustomscheck.netlify.app/").strip() or "https://kcscustomscheck.netlify.app/"
+    raw, _ = common.http_get_bytes(f"{url}?{query}", timeout=40, retries=3, headers={"Referer": referer})
     text = raw.decode("utf-8-sig", errors="replace")
     _check_law_api_error(text)
     return text

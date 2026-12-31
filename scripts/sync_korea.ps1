@@ -502,8 +502,122 @@ try {
   }
 
   # 변경 없음 감지 (불필요한 빈 Netlify 재배포 방지)
-  $noChanges = (Are-ArraysEqual $existingProducts $mergedProducts) -and (Are-ArraysEqual $existingIngredients $mergedIngredients)
-  if ($noChanges -and -not $ForcePush) {
+  $mfdsChanged = -not ((Are-ArraysEqual $existingProducts $mergedProducts) -and (Are-ArraysEqual $existingIngredients $mergedIngredients))
+
+  # 4-B. 법제처 마약류 관리에 관한 법률 시행령 별표 1~8 개정 감지 (LAW_OC 설정 시)
+  $lawOc = $env:LAW_OC
+  if ([string]::IsNullOrWhiteSpace($lawOc)) {
+    $lawOc = [Environment]::GetEnvironmentVariable("LAW_OC", "User")
+  }
+  $lawReferer = $env:LAW_REFERER
+  if ([string]::IsNullOrWhiteSpace($lawReferer)) {
+    $lawReferer = [Environment]::GetEnvironmentVariable("LAW_REFERER", "User")
+  }
+  if ([string]::IsNullOrWhiteSpace($lawReferer)) {
+    $lawReferer = "https://kcscustomscheck.netlify.app/"
+  }
+
+  $lawSynced = $false
+  $lawChangedNow = $false
+  $lawStateUpdated = $false
+  $lawDir = Join-Path $root "db\law_narcotics"
+
+  if (-not [string]::IsNullOrWhiteSpace($lawOc)) {
+    try {
+      $lawOc = $lawOc.Trim()
+      $lawQuery = [System.Uri]::EscapeDataString("마약류 관리에 관한 법률 시행령")
+      $searchUrl = "http://www.law.go.kr/DRF/lawSearch.do?OC=$([System.Uri]::EscapeDataString($lawOc))&target=law&type=XML&query=$lawQuery"
+      $searchResp = Invoke-WebRequest -UseBasicParsing -Uri $searchUrl -Headers @{ Referer = $lawReferer } -TimeoutSec 25
+      $searchXml = $searchResp.Content
+      if ($searchXml.Contains("검증에 실패")) {
+        throw "법제처 API 검증 실패: $searchXml"
+      }
+      $mstMatch = [regex]::Match($searchXml, '<법령일련번호>(\d+)</법령일련번호>')
+      if (-not $mstMatch.Success) { throw "법령일련번호(MST)를 찾지 못했습니다." }
+      $mst = $mstMatch.Groups[1].Value
+      $lawId = if ($searchXml -match '<법령ID>([^<]+)</법령ID>') { $Matches[1] } else { "" }
+      $ancYd = if ($searchXml -match '<공포일자>([^<]+)</공포일자>') { $Matches[1] } else { "" }
+      $efYd  = if ($searchXml -match '<시행일자>([^<]+)</시행일자>') { $Matches[1] } else { "" }
+      $revNm = if ($searchXml -match '<제개정구분명>([^<]+)</제개정구분명>') { $Matches[1] } else { "" }
+
+      $detailUrl = "http://www.law.go.kr/DRF/lawService.do?OC=$([System.Uri]::EscapeDataString($lawOc))&target=law&type=XML&MST=$mst&BD=ON&mobileYn=N"
+      $detailResp = Invoke-WebRequest -UseBasicParsing -Uri $detailUrl -Headers @{ Referer = $lawReferer } -TimeoutSec 35
+      $detailXml = $detailResp.Content
+      if ($detailXml.Contains("검증에 실패")) {
+        throw "법제처 상세 XML 검증 실패"
+      }
+
+      $annexBlocks = [regex]::Matches($detailXml, '(?s)<별표단위[^>]*>.*?</별표단위>')
+      $annexMap = [ordered]@{}
+      $annexIndex = 0
+      foreach ($blk in $annexBlocks) {
+        $seg = $blk.Value
+        $title = if ($seg -match '(?s)<별표제목>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</별표제목>') { Clean-Text $Matches[1] } else { "" }
+        if ([string]::IsNullOrWhiteSpace($title)) { continue }
+        if ($title -match '(과징금|과태료)') { continue }
+        $annexIndex++
+        $num = if ($seg -match '<별표번호>([^<]+)</별표번호>') { ($Matches[1]).Trim().TrimStart('0') } else { "$annexIndex" }
+        $branchNum = if ($seg -match '<별표가지번호>([^<]+)</별표가지번호>') { ($Matches[1]).Trim().TrimStart('0') } else { "" }
+        $key = if ($branchNum -and $branchNum -ne "") { "별표 ${num}의${branchNum}" } else { "별표 $num" }
+        $plain = [regex]::Replace($seg, '<!\[CDATA\[|\]\]>|<[^>]+>', ' ')
+        $plain = Clean-Text $plain
+        $annexMap[$key] = [ordered]@{ title = $title; textLength = $plain.Length; text = $plain }
+      }
+
+      if ($annexMap.Count -eq 0) {
+        throw "법제처 상세 XML에서 마약류 별표를 추출하지 못했습니다."
+      }
+
+      $hashInput = ($annexMap.Keys | Sort-Object | ForEach-Object { "$_|$($annexMap[$_].text)" }) -join "`n"
+      $shaObj = [System.Security.Cryptography.SHA256]::Create()
+      $hashBytes = $shaObj.ComputeHash($utf8NoBom.GetBytes($hashInput))
+      $currentHash = ([BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
+
+      $statePath = Join-Path $lawDir "state.json"
+      $prevHash = ""
+      if (Test-Path -LiteralPath $statePath) {
+        $prevState = ([System.IO.File]::ReadAllText($statePath, $utf8NoBom)) | ConvertFrom-Json
+        $prevHash = [string]$prevState.annexHash
+      }
+
+      $isFirstLawSync = [string]::IsNullOrWhiteSpace($prevHash)
+      $lawChangedNow = (-not $isFirstLawSync) -and ($currentHash -ne $prevHash)
+      $lawStateUpdated = $isFirstLawSync -or $lawChangedNow
+      $lawSynced = $true
+
+      Write-Log ("법제처 마약류 시행령 확인 완료: 시행일={0}, 공포일={1}, 물질 별표={2}개, 변경감지={3}" -f $efYd, $ancYd, $annexMap.Count, $(if ($lawChangedNow) { "예" } else { "아니오" }))
+
+      if (-not $DryRun -and $lawStateUpdated) {
+        if (-not (Test-Path -LiteralPath $lawDir)) { New-Item -ItemType Directory -Path $lawDir -Force | Out-Null }
+        $lawNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $stateObj = [ordered]@{
+          syncedAt   = $lawNow
+          law        = [ordered]@{ name = "마약류 관리에 관한 법률 시행령"; mst = $mst; lawId = $lawId; ancYd = $ancYd; efYd = $efYd; revision = $revNm }
+          annexCount = $annexMap.Count
+          annexHash  = $currentHash
+          annexes    = ($annexMap.Keys | ForEach-Object { [ordered]@{ key = $_; title = $annexMap[$_].title; textLength = $annexMap[$_].textLength } })
+        }
+        [System.IO.File]::WriteAllText($statePath, ($stateObj | ConvertTo-Json -Depth 5) + "`n", $utf8NoBom)
+
+        $reportLines = @(
+          "법령: 마약류 관리에 관한 법률 시행령",
+          "법령일련번호(MST): $mst / 법령ID: $lawId",
+          "공포일: $ancYd / 시행일: $efYd ($revNm)",
+          "확인시각(UTC): $lawNow",
+          "변경 감지: $(if ($lawChangedNow) { '예 (별표 개정 감지 - 관리자 검토 필요)' } elseif ($isFirstLawSync) { '초기 기준 스냅샷 생성 완료' } else { '아니오' })",
+          "감시 중인 물질 별표 ($($annexMap.Count)개):"
+        )
+        foreach ($k in $annexMap.Keys) {
+          $reportLines += "  - ${k}: $($annexMap[$k].title) ($($annexMap[$k].textLength)자)"
+        }
+        [System.IO.File]::WriteAllText((Join-Path $lawDir "change_report.txt"), ($reportLines -join "`n") + "`n", $utf8NoBom)
+      }
+    } catch {
+      Write-Log ("경고(법제처 동기화 실패, 식약처는 정상 계속): {0}" -f $_.Exception.Message)
+    }
+  }
+
+  if (-not $mfdsChanged -and -not $lawStateUpdated -and -not $ForcePush) {
     Write-Log "변경된 DB 항목이 없어 커밋·푸시를 건너뜁니다."
     exit 0
   }
@@ -519,8 +633,8 @@ try {
     throw "HTML에서 DB_SYNC_META 객체를 찾지 못했습니다."
   }
   $metaObj = $metaMatch.Groups[1].Value | ConvertFrom-Json
-  $lawChecked = if ($null -ne $metaObj.lawCheckedAt) { $metaObj.lawCheckedAt } else { $null }
-  $lawChanged = if ($null -ne $metaObj.lawChanged) { [bool]$metaObj.lawChanged } else { $false }
+  $lawChecked = if ($lawSynced) { $nowUtc } elseif ($null -ne $metaObj.lawCheckedAt) { $metaObj.lawCheckedAt } else { $null }
+  $lawChanged = if ($lawSynced) { $lawChangedNow } elseif ($null -ne $metaObj.lawChanged) { [bool]$metaObj.lawChanged } else { $false }
 
   $newMeta = [ordered]@{
     syncedAt             = $nowUtc
@@ -581,6 +695,8 @@ try {
       $headSha = ((& $gh api "repos/$Repo/git/ref/heads/$Branch") | ConvertFrom-Json).object.sha
       $baseTreeSha = ((& $gh api "repos/$Repo/git/commits/$headSha") | ConvertFrom-Json).tree.sha
       $targets = @("index.html", "db/mfds_products.json")
+      if (Test-Path -LiteralPath (Join-Path $root "db\law_narcotics\state.json")) { $targets += "db/law_narcotics/state.json" }
+      if (Test-Path -LiteralPath (Join-Path $root "db\law_narcotics\change_report.txt")) { $targets += "db/law_narcotics/change_report.txt" }
       $treeEntries = @()
       foreach ($rel in $targets) {
         $full = Join-Path $root ($rel.Replace("/", "\"))
