@@ -2,8 +2,9 @@ name: CustomsCheck 공식 DB 자동 동기화
 
 on:
   schedule:
-    # 매일 한국시간 오전 6시 (UTC 21:00) 자동 실행
-    - cron: "0 21 * * *"
+    # 2주에 1회(격주 월요일) 한국시간 오전 6시 (UTC 일요일 21:00) 자동 실행
+    # GitHub Actions cron은 격주 표현을 직접 지원하지 않아 매주 실행 후 짝수 주차(14일 주기)에만 동기화 수행
+    - cron: "0 21 * * 0"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -19,15 +20,38 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      - name: 2주 주기(격주) 실행 여부 확인
+        id: cadence
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "수동 실행($EVENT_NAME)이므로 2주 주기 제한 없이 즉시 실행합니다."
+            exit 0
+          fi
+          EPOCH_WEEK=$(( $(date -u +%s) / 604800 ))
+          if [ $(( EPOCH_WEEK % 2 )) -eq 0 ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "2주 주기 실행 주차(epoch_week=${EPOCH_WEEK})입니다. DB 동기화를 진행합니다."
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "이번 주는 2주 주기 건너뛰기 주차(epoch_week=${EPOCH_WEEK})입니다. 다음 주에 자동 실행됩니다."
+          fi
+
       - name: 저장소 가져오기
+        if: ${{ steps.cadence.outputs.should_run == 'true' }}
         uses: actions/checkout@v4
 
       - name: Python 3.12 준비
+        if: ${{ steps.cadence.outputs.should_run == 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: 공식 DB 자동 동기화 실행
+        if: ${{ steps.cadence.outputs.should_run == 'true' }}
         env:
           ENABLE_DATA_GO_KR: ${{ vars.ENABLE_DATA_GO_KR }}
           FOODSAFETY_API_KEY: ${{ secrets.FOODSAFETY_API_KEY }}
@@ -38,7 +62,7 @@ jobs:
         run: python scripts/update_all.py
 
       - name: 법제처 별표 감지 결과 아티팩트 업로드
-        if: ${{ always() && hashFiles('db/law_narcotics/change_report.txt') != '' }}
+        if: ${{ always() && steps.cadence.outputs.should_run == 'true' && hashFiles('db/law_narcotics/change_report.txt') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: narcotics-law-sync-result
@@ -46,7 +70,7 @@ jobs:
           if-no-files-found: warn
 
       - name: 변경사항 커밋 및 푸시
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ steps.cadence.outputs.should_run == 'true' && inputs.dry_run != true }}
         run: |
           git config user.name "CustomsCheck DB Bot"
           git config user.email "actions@users.noreply.github.com"
